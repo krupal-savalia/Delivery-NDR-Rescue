@@ -1,68 +1,73 @@
--- One row per TMS key. Key is encrypted by the app; key_hash finds it again.
-create table tenants (
-  id bigint generated always as identity primary key,
-  key_hash text not null unique,
-  key_encrypted text not null
+-- One TMS API key = one tenant. The eval API sends the key with each new conversation.
+CREATE TABLE tenants (
+  id          BIGSERIAL PRIMARY KEY,
+  key_hash    TEXT UNIQUE NOT NULL,
+  api_key_enc TEXT NOT NULL              -- encrypted; never log the key
 );
-create table ndr_events (
-  tenant_id bigint not null references tenants,
-  ndr_id text not null,
-  awb text not null,
-  reason_code text not null,
-  attempted_at timestamptz not null,
-  data jsonb not null,               -- full event (PII: never log)
-  primary key (tenant_id, ndr_id)
+
+CREATE TABLE shipments (                 -- one row per NDR event
+  id                 BIGSERIAL PRIMARY KEY,
+  tenant_id          BIGINT NOT NULL REFERENCES tenants,
+  ndr_id             TEXT NOT NULL,
+  awb                TEXT NOT NULL,
+  brand              TEXT NOT NULL,
+  reason_code        TEXT NOT NULL,
+  cod_amount         INT NOT NULL,
+  customer_name      TEXT NOT NULL,      -- PII: never log or send to the LLM
+  phone              TEXT NOT NULL,      -- PII
+  line1              TEXT NOT NULL,      -- PII
+  city               TEXT NOT NULL,
+  pincode            TEXT NOT NULL,
+  preferred_language TEXT,
+  status             TEXT NOT NULL DEFAULT 'NDR',
+  first_contacted_at TIMESTAMPTZ,
+  resolved_at        TIMESTAMPTZ,
+  UNIQUE (tenant_id, ndr_id)
 );
--- Each eval start creates a new conversation, so no unique key on the NDR here.
-create table conversations (
-  id uuid primary key,
-  tenant_id bigint not null,
-  ndr_id text not null,
-  source text not null check (source in ('live','eval')),
-  language text not null,
-  state text not null,
-  mode text not null default 'ai' check (mode in ('ai','human')),
-  version int not null default 0,
-  pending jsonb,                     -- outcome waiting for "yes"
-  reminder_at timestamptz,
-  created_at timestamptz not null default now(),
-  resolved_at timestamptz,
-  foreign key (tenant_id, ndr_id) references ndr_events
+
+CREATE TABLE conversations (
+  id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  shipment_id     BIGINT NOT NULL REFERENCES shipments,
+  state           TEXT NOT NULL DEFAULT 'OPEN',
+  handler         TEXT NOT NULL DEFAULT 'AI' CHECK (handler IN ('AI', 'HUMAN')),
+  language        TEXT NOT NULL,
+  draft           JSONB,                 -- waiting for the customer's yes
+  version         INT NOT NULL DEFAULT 0,
+  reminder_due_at TIMESTAMPTZ,
+  reminder_sent   BOOLEAN NOT NULL DEFAULT FALSE,
+  llm_cost_inr    NUMERIC(10, 4) NOT NULL DEFAULT 0,
+  is_eval         BOOLEAN NOT NULL DEFAULT FALSE
 );
-create table messages (
-  id bigint generated always as identity primary key,
-  conversation_id uuid not null references conversations,
-  sender text not null check (sender in ('customer','ai','ops')),
-  body text not null,
-  created_at timestamptz not null default now()
+
+CREATE TABLE messages (
+  id              BIGSERIAL PRIMARY KEY,
+  conversation_id UUID NOT NULL REFERENCES conversations,
+  sender          TEXT NOT NULL CHECK (sender IN ('CUSTOMER', 'AI', 'OPS')),
+  text            TEXT NOT NULL,         -- contains PII; mask before LLM or logs
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
--- Outbox. idem_key is random, made once per confirmed intent, reused on every retry.
-create table tms_writes (
-  id bigint generated always as identity primary key,
-  conversation_id uuid not null references conversations,
-  action text not null check (action in ('reattempt','address','payment-mode','rto','opt-out')),
-  payload jsonb not null,
-  idem_key uuid not null unique,
-  status text not null default 'pending' check (status in ('pending','sending','done','rejected')),
-  attempts int not null default 0,
-  lease_until timestamptz,
-  response jsonb,
-  created_at timestamptz not null default now()
+
+CREATE TABLE tms_jobs (
+  idem_key     UUID PRIMARY KEY DEFAULT gen_random_uuid(),  -- sent as Idempotency-Key
+  shipment_id  BIGINT NOT NULL REFERENCES shipments,
+  action       TEXT NOT NULL,
+  payload      JSONB NOT NULL,
+  status       TEXT NOT NULL DEFAULT 'PENDING',
+  attempts     INT NOT NULL DEFAULT 0,
+  locked_until TIMESTAMPTZ,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
--- At most one unfinished write per conversation and action.
-create unique index one_open_write on tms_writes (conversation_id, action)
-  where status in ('pending','sending');
-create table timeline (
-  id bigint generated always as identity primary key,
-  tenant_id bigint not null references tenants,
-  awb text not null,
-  event text not null,
-  detail text,                       -- masked
-  at timestamptz not null default now()
+
+CREATE TABLE events (                    -- per-shipment timeline, no PII
+  id          BIGSERIAL PRIMARY KEY,
+  shipment_id BIGINT NOT NULL REFERENCES shipments,
+  type        TEXT NOT NULL,
+  actor       TEXT NOT NULL,
+  detail      JSONB NOT NULL DEFAULT '{}',
+  at          TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-create table opt_outs (
-  tenant_id bigint not null references tenants,
-  phone_hash text not null,
-  at timestamptz not null default now(),
-  primary key (tenant_id, phone_hash)
+
+CREATE TABLE opt_outs (
+  phone_hash TEXT PRIMARY KEY,           -- keyed hash, not the number
+  at         TIMESTAMPTZ NOT NULL DEFAULT now()
 );
