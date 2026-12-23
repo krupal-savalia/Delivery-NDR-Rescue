@@ -1,7 +1,7 @@
 import asyncio
 import os
 
-os.environ.update(ENABLE_EVAL_API="true", OPS_PASSWORD="pw", TMS_API_KEY="k", DATABASE_URL="sqlite:////tmp/t.db")
+os.environ.update(ENABLE_EVAL_API="true", OPS_PASSWORD="pw", TMS_API_KEY="k", DATABASE_URL=os.getenv("TEST_DATABASE_URL", "sqlite:////tmp/t.db"))
 if os.path.exists("/tmp/t.db"):
     os.remove("/tmp/t.db")
 
@@ -74,3 +74,11 @@ def test_ai_answers_waiting_message_after_handback():
     assert len(WRITES) == before  # it asks to confirm, it does not book
     web.post("/api/chat/back", json={"text": "yes"})
     assert WRITES[-1] == "reattempt"
+
+
+def test_health_and_eval_key_is_encrypted():
+    assert web.get("/health").json() == {"ok": True}
+    cid = web.post("/api/eval/conversations", json={"awb": "A1", "tms_api_key": "secret-key-123"}).json()["conversation_id"]
+    saved = store.load(cid)
+    assert "secret-key-123" not in str(saved)
+    assert api.BOX.decrypt(saved["key_enc"].encode()) == b"secret-key-123"

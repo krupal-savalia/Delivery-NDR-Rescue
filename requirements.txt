@@ -3,4 +3,5 @@ uvicorn
 httpx
 sqlalchemy
 psycopg[binary]
+cryptography
 pytest

@@ -1,5 +1,6 @@
 """Eval hooks, customer chat, Ops Console. Run with ONE worker: uvicorn api:app --workers 1"""
 import asyncio
+import base64
 import hashlib
 import hmac
 import os
@@ -10,6 +11,7 @@ from collections import defaultdict
 from contextlib import asynccontextmanager
 from datetime import datetime
 
+from cryptography.fernet import Fernet
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
@@ -23,7 +25,7 @@ SECRET = os.getenv("APP_SECRET", "dev-only").encode()
 REMIND = float(os.getenv("REMIND_MINUTES", "180")) * 60
 LOCKS = defaultdict(asyncio.Lock)
 REMINDER = {"en": "Reminder: ", "hinglish": "Reminder: ", "hi": "याद दिला रहे हैं: ", "ta": "நினைவூட்டல்: "}
-EVAL_KEYS = {}  # eval API keys stay in memory, never in the database
+BOX = Fernet(base64.urlsafe_b64encode(hashlib.sha256(SECRET).digest()))  # encrypts eval API keys
 
 
 def digest(value):
@@ -31,19 +33,28 @@ def digest(value):
 
 
 def client(cid, data):
-    key = EVAL_KEYS.get(cid) if data["eval"] else os.getenv("TMS_API_KEY")
+    key = BOX.decrypt(data["key_enc"].encode()).decode() if data["eval"] else os.getenv("TMS_API_KEY")
     if not key:
-        raise HTTPException(409, "no TMS key for this conversation (restarted?)")
+        raise HTTPException(409, "no TMS key for this conversation ")
     return Tms(key)
 
 
-def open_conv(cid, ndr, is_eval):
+def save(cid, d):
+    """Also records when the next reminder or handoff is due, if any."""
+    waiting = not (d["eval"] or d["replied"] or d["needs_human"] or d["handler"] != "AI"
+                   or d["conv"]["state"] == "stopped")
+    store.save(cid, d, (d["reminded_at"] or d["created"]) + REMIND if waiting else None)
+
+
+def open_conv(cid, ndr, is_eval, key=None):
     conv, out = engine.start(ndr)
     data = {"conv": conv, "messages": [{"from": "AI", "text": t} for t in out], "eval": is_eval,
             "reason": ndr["reason_code"], "brand": ndr.get("brand", ""), "handler": "AI",
             "phone": digest(ndr["customer"].get("phone", "")), "created": time.time(),
             "resolved_at": None, "actions": [], "replied": False, "reminded_at": None, "needs_human": False}
-    store.save(cid, data)
+    if key:
+        data["key_enc"] = BOX.encrypt(key.encode()).decode()
+    save(cid, data)
     store.log(cid, "OUTREACH_SENT", "AI", ndr["reason_code"])
     return out
 
@@ -81,13 +92,13 @@ async def customer_says(cid, text):
         if data["handler"] == "AI" or engine.STOP.search(text.strip()):  # STOP works during takeover
             out = await ai_turn(cid, data, text)
         data["messages"] += [{"from": "AI", "text": t} for t in out]
-        store.save(cid, data)
+        save(cid, data)
         return out
 
 
 async def remind():
     """One reminder to silent customers, then hand to the ops team."""
-    for cid, _ in store.all_convs():
+    for cid in store.due(time.time()):
         async with LOCKS[cid]:
             d = store.load(cid)
             if d["eval"] or d["replied"] or d["needs_human"] or d["handler"] != "AI":
@@ -102,7 +113,7 @@ async def remind():
                 store.log(cid, "HANDED_TO_OPS", "SYSTEM", "no reply")
             else:
                 continue
-            store.save(cid, d)
+            save(cid, d)
 
 
 async def reminder_loop():
@@ -147,12 +158,16 @@ if os.getenv("ENABLE_EVAL_API") == "true":
         if not ndr:
             raise HTTPException(404, "no NDR for this awb")
         cid = str(uuid.uuid4())
-        EVAL_KEYS[cid] = body.tms_api_key
-        return {"conversation_id": cid, "messages": [{"text": t} for t in open_conv(cid, ndr, True)]}
+        return {"conversation_id": cid, "messages": [{"text": t} for t in open_conv(cid, ndr, True, body.tms_api_key)]}
 
     @app.post("/api/eval/conversations/{cid}/messages")
     async def message(cid: str, body: Message):
         return {"messages": [{"text": t} for t in await customer_says(cid, body.text)]}
+
+
+@app.get("/health")
+def health():
+    return {"ok": True}  # for the keep-awake ping; does not touch the database
 
 
 @app.get("/chat/{cid}")
@@ -185,7 +200,7 @@ async def sync(limit: int = 20):
     key = os.getenv("TMS_API_KEY")
     if not key:
         raise HTTPException(409, "set TMS_API_KEY")
-    stopped = {d["phone"] for _, d in store.all_convs() if d["conv"]["state"] == "stopped"}
+    stopped = store.stopped_phones()
     page, made = 1, 0
     while page and made < limit:
         res = await Tms(key).list_ndr(page)
@@ -200,15 +215,11 @@ async def sync(limit: int = 20):
 
 @app.get("/api/ops/list", dependencies=[Depends(ops)])
 def listing():
-    rows = [{"id": cid, "brand": d["brand"], "reason": d["reason"], "handler": d["handler"],
-             "status": "needs_human" if d["needs_human"] else d["conv"]["state"], "eval": d["eval"],
-             "lang": d["conv"]["lang"]} for cid, d in store.all_convs()]
-    data = [d for _, d in store.all_convs()]
-    done = [d for d in data if d["resolved_at"]]
-    rescued = [d for d in done if set(d["actions"]) - {"rto"} and d["actions"][-1] != "rto"]
-    metrics = {"contacted": len(data), "resolved": len(done),
-               "rescued_pct": round(100 * len(rescued) / len(data), 1) if data else 0,
-               "avg_minutes_to_resolve": round(sum(d["resolved_at"] - d["created"] for d in done) / 60 / len(done), 1) if done else 0}
+    rows = store.summaries()
+    done = [r for r in rows if r["resolved_at"]]
+    metrics = {"contacted": len(rows), "resolved": len(done),
+               "rescued_pct": round(100 * sum(r["rescued"] for r in rows) / len(rows), 1) if rows else 0,
+               "avg_minutes_to_resolve": round(sum(r["resolved_at"] - r["created"] for r in done) / 60 / len(done), 1) if done else 0}
     return {"rows": rows, "metrics": metrics}
 
 
@@ -232,7 +243,7 @@ async def takeover(cid: str):
         if data["handler"] == "AI" and last["from"] == "CUSTOMER":  # answer what is waiting
             out = await ai_turn(cid, data, last["text"])
             data["messages"] += [{"from": "AI", "text": t} for t in out]
-        store.save(cid, data)
+        save(cid, data)
     return {}
 
 
@@ -243,6 +254,6 @@ async def ops_send(cid: str, body: Message):
         if data["handler"] != "HUMAN" or data["conv"]["state"] == "stopped":
             raise HTTPException(409, "take over first; never message after STOP")
         data["messages"].append({"from": "OPS", "text": body.text})
-        store.save(cid, data)
+        save(cid, data)
         store.log(cid, "OPS_MESSAGE", "OPS")
     return {}

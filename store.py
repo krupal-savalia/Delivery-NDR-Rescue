@@ -1,32 +1,58 @@
-"""Two tables. SQLite locally; set DATABASE_URL to Postgres when deployed."""
+"""SQLite locally, Postgres when DATABASE_URL is set. Lists read small columns, not whole chats."""
 import os
 import time
 
-from sqlalchemy import JSON, Column, Float, Integer, MetaData, String, Table, create_engine, delete, insert, select
+from sqlalchemy import (JSON, Boolean, Column, Float, Integer, MetaData, String, Table,
+                        create_engine, delete, insert, select, text)
 
 url = os.getenv("DATABASE_URL", "sqlite:///app.db").replace("postgresql://", "postgresql+psycopg://")
 db = create_engine(url, pool_pre_ping=True)
 meta = MetaData()
-convs = Table("convs", meta, Column("id", String, primary_key=True), Column("data", JSON))
+chats = Table("chats", meta, Column("id", String, primary_key=True), Column("data", JSON),
+              Column("brand", String), Column("reason", String), Column("status", String),
+              Column("handler", String), Column("lang", String), Column("phone", String),
+              Column("eval", Boolean), Column("created", Float), Column("resolved_at", Float),
+              Column("rescued", Boolean), Column("next_due", Float, index=True))
 events = Table("timeline", meta, Column("id", Integer, primary_key=True), Column("conv_id", String, index=True),
                Column("at", Float), Column("type", String), Column("actor", String), Column("detail", String))
 meta.create_all(db)
-
-
-def save(cid, data):
+if db.dialect.name == "postgresql":  # Supabase: block its public REST API from reading these tables
     with db.begin() as c:
-        c.execute(delete(convs).where(convs.c.id == cid))
-        c.execute(insert(convs).values(id=cid, data=data))
+        for table in meta.tables:
+            c.execute(text(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"))
+
+
+def save(cid, d, next_due):
+    state = d["conv"]["state"]
+    row = dict(id=cid, data=d, brand=d["brand"], reason=d["reason"], handler=d["handler"],
+               status="needs_human" if d["needs_human"] and state != "stopped" else state,
+               lang=d["conv"]["lang"], phone=d["phone"], eval=d["eval"], created=d["created"],
+               resolved_at=d["resolved_at"], next_due=next_due,
+               rescued=bool(d["resolved_at"] and d["actions"] and d["actions"][-1] != "rto"))
+    with db.begin() as c:
+        c.execute(delete(chats).where(chats.c.id == cid))
+        c.execute(insert(chats).values(**row))
 
 
 def load(cid):
     with db.connect() as c:
-        return c.execute(select(convs.c.data).where(convs.c.id == cid)).scalar()
+        return c.execute(select(chats.c.data).where(chats.c.id == cid)).scalar()
 
 
-def all_convs():
+def summaries():
+    cols = [col for col in chats.c if col.name not in ("data", "phone", "next_due")]
     with db.connect() as c:
-        return c.execute(select(convs)).all()
+        return [dict(r._mapping) for r in c.execute(select(*cols).order_by(chats.c.created.desc()))]
+
+
+def due(now):
+    with db.connect() as c:
+        return c.execute(select(chats.c.id).where(chats.c.next_due <= now)).scalars().all()
+
+
+def stopped_phones():
+    with db.connect() as c:
+        return set(c.execute(select(chats.c.phone).where(chats.c.status == "stopped")).scalars())
 
 
 def log(cid, type, actor, detail=""):
