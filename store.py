@@ -53,7 +53,8 @@ def metrics():
             func.count(), func.count(chats.c.resolved_at),
             func.avg(chats.c.resolved_at - chats.c.created))).one()
         rescued = c.execute(select(func.count()).where(chats.c.rescued.is_(True))).scalar()
-    return {"contacted": total, "resolved": resolved,
+        cost = sum(float(v) for v in c.execute(select(events.c.detail).where(events.c.type == "LLM_USED")).scalars())
+    return {"llm_rupees_per_rescue": round(cost / rescued, 3) if rescued else 0, "contacted": total, "resolved": resolved,
             "rescued_pct": round(100 * rescued / total, 1) if total else 0,
             "avg_minutes_to_resolve": round(float(seconds or 0) / 60, 1)}
 

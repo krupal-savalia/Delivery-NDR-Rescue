@@ -3,6 +3,7 @@ import re
 import uuid
 from datetime import timedelta
 
+import llm
 from tms import TmsError, allowed_dates
 
 R = lambda p: re.compile(p, re.I)
@@ -12,12 +13,14 @@ DISCOUNT = R(r"discount|refund|cashback|free delivery|chhoot|छूट|रिफ
 OFFTOPIC = R(r"match|cricket|score|recommend|phone batao|मैच|மேட்ச்")
 PREPAID = R(r"online|\bupi\b|prepaid|ऑनलाइन|ஆன்லைன")
 RTO = R(r"never ordered|don'?t want|cancel|return it|nahi chahiye|order hi nahi|नहीं चाहिए|ऑर्डर नहीं|रद्द|ரத்து|வேண்டாம்")
-YES = ("yes", "haan", "ok", "correct", "sahi", "हाँ", "हां", "ஆம்", "சரி")
+YES = ("yes", "haan", "ok", "correct", "sahi", "right", "that's right", "confirm", "theek", "thik", "ji haan", "जी", "ஆமா", "हाँ", "हां", "ஆம்", "சரி")
 NO = R(r"^\W*(no\b|nahi|नहीं|இல்லை)")
 DAYS = [(2, R(r"day after|\bparso|परसों|நாளை மறுநாள்")), (1, R(r"tomorrow|\bkal\b|कल|நாளை")),
         (0, R(r"\btoday\b|\baaj\b|आज|இன்று"))]
 SLOTS = [("morning", R(r"morning|subah|सुबह|காலை")), ("afternoon", R(r"afternoon|dopahar|दोपहर|மதியம்|பிற்பகல்")),
          ("evening", R(r"evening|sh?aa?m\b|शाम|மாலை"))]
+ADDRESS = R(r"\b(flat|house no|plot|road|street|nagar|colony|lane|sector|apartment)\b|मकान|गली|सड़क|வீடு எண்|தெரு|\b[A-Z]-\d+\b|\b\d+/\d+\b")
+MENU = "day and time / address / online payment / return"
 LANDMARK = R(r"\blandmark\b|\bnear\b|ke paas|के पास|அருகில்")
 
 KEYS = "confirm done ask sunday offer redirect abuse stop failed CUSTOMER_NOT_REACHABLE ADDRESS_ISSUE CUSTOMER_REFUSED COD_NOT_READY FUTURE_DELIVERY_REQUESTED".split()
@@ -45,6 +48,26 @@ TEXT = {
 }
 
 
+def book(conv, day, slot, today):
+    conv["day"] = day if day is not None else conv.get("day")
+    conv["slot"] = slot or conv.get("slot")
+    if conv["day"] is None or not conv["slot"]:
+        return say(conv, "ask", "day" if conv["day"] is None else "morning / afternoon / evening")
+    date = today + timedelta(days=conv["day"])
+    if date not in allowed_dates(today):
+        conv["day"], conv["draft"] = None, {}
+        return say(conv, "sunday")
+    body = {"date": date.isoformat(), "slot": conv["slot"], "note": "Confirmed on chat"}
+    return propose(conv, "reattempt", body, f"{date:%d %b}, {conv['slot']}")
+
+
+async def stop(conv, tms):
+    conv["state"], conv["draft"] = "stopped", {}
+    conv["optout_key"] = str(uuid.uuid4())
+    await opt_out(conv, tms)
+    return say(conv, "stop")
+
+
 def say(conv, key, x=""):
     return [TEXT[conv["lang"]][KEYS.index(key)].format(x=x)]
 
@@ -63,7 +86,7 @@ def language(text, current):
 def start(ndr):
     city, pref = ndr["address"]["city"], ndr["customer"]["preferred_language"]
     default = "ta" if city in ("Chennai", "Coimbatore") else "hinglish" if city in ("Delhi", "Lucknow", "Patna", "Jaipur") else "en"
-    conv = {"awb": ndr["awb"], "city": city, "lang": pref or default, "draft": {}, "state": "open"}
+    conv = {"awb": ndr["awb"], "name": ndr["customer"].get("name", ""), "city": city, "lang": pref or default, "draft": {}, "state": "open"}
     return conv, say(conv, ndr["reason_code"])
 
 
@@ -119,10 +142,7 @@ async def reply(conv, text, tms, today):
         return []
     conv["lang"] = language(text, conv["lang"])
     if STOP.search(text):
-        conv["state"], conv["draft"] = "stopped", {}
-        conv["optout_key"] = str(uuid.uuid4())
-        await opt_out(conv, tms)
-        return say(conv, "stop")
+        return await stop(conv, tms)
     for pattern, key in ((ABUSE, "abuse"), (DISCOUNT, "offer"), (OFFTOPIC, "redirect")):
         if pattern.search(text):
             conv["draft"] = {}
@@ -151,16 +171,7 @@ async def reply(conv, text, tms, today):
     if PREPAID.search(text):
         return propose(conv, "payment-mode", {"mode": "prepaid"}, "online payment")
     if day is not None or slot:
-        conv["day"] = day if day is not None else conv.get("day")
-        conv["slot"] = slot or conv.get("slot")
-        if conv["day"] is None or not conv["slot"]:
-            return say(conv, "ask", "day" if conv["day"] is None else "morning / afternoon / evening")
-        date = today + timedelta(days=conv["day"])
-        if date not in allowed_dates(today):
-            conv["day"], conv["draft"] = None, {}
-            return say(conv, "sunday")
-        body = {"date": date.isoformat(), "slot": conv["slot"], "note": "Confirmed on chat"}
-        return propose(conv, "reattempt", body, f"{date:%d %b}, {conv['slot']}")
+        return book(conv, day, slot, today)
 
     draft = conv["draft"]
     if draft and text.lower().startswith(YES):
@@ -170,8 +181,35 @@ async def reply(conv, text, tms, today):
             return say(conv, "failed")
         conv["draft"], conv["state"] = {}, "resolved"
         return say(conv, "done", res.get("payment_link") or "✓")
-    if conv["state"] == "resolved" and not NO.search(text):
-        return say(conv, "done", "✓")
+    if ADDRESS.search(text) or (LANDMARK.search(text) and "," in text) or text.count(",") >= 3:
+        conv.setdefault("address", {}).update(parse_address(text))  # never sent to the LLM
+        conv["draft"] = {}
+        return await address_step(conv, tms)
     if NO.search(text):
         conv["draft"] = {}
-    return say(conv, "ask", "day and time / address / online payment / return")
+        return say(conv, "ask", MENU)
+    return await fallback(conv, text, tms, today)
+
+
+async def fallback(conv, text, tms, today):
+    labels, cost = await llm.classify(llm.mask(text, conv.get("name", "")))
+    conv["llm_cost"] = conv.get("llm_cost", 0) + cost
+    intent = labels.get("intent")
+    if intent == "opt_out":
+        return await stop(conv, tms)
+    keys = {"abuse": "abuse", "discount": "offer", "offtopic": "redirect"}
+    if intent in keys:
+        conv["draft"] = {}
+        return say(conv, keys[intent])
+    if intent == "prepaid":
+        return propose(conv, "payment-mode", {"mode": "prepaid"}, "online payment")
+    if intent == "return":
+        return propose(conv, "rto", {"reason": "Customer asked to return"}, "RTO / return")
+    day, slot = labels.get("day"), labels.get("slot")
+    day = day if day in (0, 1, 2, 3) else None
+    slot = slot if slot in ("morning", "afternoon", "evening") else None
+    if intent == "reschedule" and (day is not None or slot):
+        return book(conv, day, slot, today)
+    if conv["state"] == "resolved":
+        return say(conv, "done", "✓")
+    return say(conv, "ask", MENU)

@@ -63,6 +63,7 @@ def open_conv(cid, ndr, is_eval, key=None):
 async def ai_turn(cid, data, text):
     """Let the engine answer one customer message. The caller holds the lock and saves."""
     conv = data["conv"]
+    spent = conv.get("llm_cost", 0)
     draft, state = dict(conv["draft"]), conv["state"]
     try:
         out = await engine.reply(conv, text, client(cid, data), datetime.now(IST).date())
@@ -77,6 +78,8 @@ async def ai_turn(cid, data, text):
         store.log(cid, "TMS_WRITTEN", "AI", draft["action"])
     elif conv["draft"] and conv["draft"] != draft:
         store.log(cid, "AWAITING_CONFIRMATION", "AI", conv["draft"]["action"])
+    if conv.get("llm_cost", 0) > spent:
+        store.log(cid, "LLM_USED", "AI", f"{conv['llm_cost'] - spent:.4f}")
     return out
 
 
