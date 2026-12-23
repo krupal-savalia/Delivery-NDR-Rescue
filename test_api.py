@@ -82,3 +82,8 @@ def test_health_and_eval_key_is_encrypted():
     saved = store.load(cid)
     assert "secret-key-123" not in str(saved)
     assert api.BOX.decrypt(saved["key_enc"].encode()) == b"secret-key-123"
+
+
+def test_home_page_goes_to_ops():
+    res = web.get("/", follow_redirects=False)
+    assert res.status_code in (302, 307) and res.headers["location"] == "/ops"

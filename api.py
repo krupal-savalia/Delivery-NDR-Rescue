@@ -13,7 +13,7 @@ from datetime import datetime
 
 from cryptography.fernet import Fernet
 from fastapi import Depends, FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel
 
@@ -163,6 +163,11 @@ if os.getenv("ENABLE_EVAL_API") == "true":
     @app.post("/api/eval/conversations/{cid}/messages")
     async def message(cid: str, body: Message):
         return {"messages": [{"text": t} for t in await customer_says(cid, body.text)]}
+
+
+@app.get("/")
+def home():
+    return RedirectResponse("/ops")
 
 
 @app.get("/health")
