@@ -1,0 +1,89 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NDR Rescue</title>
+<style>
+  body {
+    font: 15px system-ui;
+    margin: 12px auto;
+    max-width: 900px;
+    padding: 0 8px;
+    color-scheme: light dark
+  }
+
+  .m {
+    padding: 8px 12px;
+    margin: 6px 0;
+    border: 1px solid #8886;
+    border-radius: 12px;
+    width: fit-content;
+    max-width: 80%;
+    white-space: pre-wrap
+  }
+
+  .CUSTOMER {
+    margin-left: auto;
+    background: #2a75
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse
+  }
+
+  td {
+    border-bottom: 1px solid #8884;
+    padding: 5px;
+    cursor: pointer
+  }
+
+  input,
+  select,
+  button {
+    font: inherit;
+    padding: 6px
+  }
+</style>
+<div id="ops" hidden>
+  <h3 id="metrics"></h3><button id="sync">Load 20 NDRs</button>
+  <input id="filter" placeholder="Filter: brand, reason, status, language">
+  <table id="rows"></table>
+</div>
+<div id="view">
+  <div id="actions" hidden><button id="take"></button> <a id="link" target="_blank">Customer chat</a></div>
+  <div id="chat"></div><input id="text" placeholder="Message"><button id="send">Send</button>
+  <pre id="time" style="white-space:pre-wrap"></pre>
+</div>
+<script>
+  const $ = i => document.getElementById(i), isOps = location.pathname == "/ops"
+  let cid = isOps ? null : location.pathname.split("/")[2]
+  const post = (u, b) => fetch(u, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(b || {}) }).then(r => { if (!r.ok) alert("Failed: " + r.status) })
+  const el = (t, s, c) => { const e = document.createElement(t); e.textContent = s; e.className = c || ""; return e }
+  async function load() {
+    if (isOps) {
+      const d = await (await fetch("/api/ops/list")).json()
+      $("metrics").textContent = Object.entries(d.metrics).map(([k, v]) => k.replaceAll("_", " ") + ": " + v).join("  |  ")
+      const q = $("filter").value.toLowerCase()
+      $("rows").replaceChildren(...d.rows.map(r => {
+        const s = [r.brand, r.reason, r.status, r.lang, r.handler, r.eval ? "eval" : ""], tr = el("tr", "")
+        if (!s.join(" ").toLowerCase().includes(q)) return ""
+        tr.append(...s.map(x => el("td", x))); tr.onclick = () => { cid = r.id; load() }; return tr
+      }))
+    }
+    $("view").hidden = !cid; if (!cid) return
+    const d = await (await fetch((isOps ? "/api/ops/conv/" : "/api/chat/") + cid)).json()
+    $("chat").replaceChildren(...d.messages.map(m => el("div", m.text, "m " + m.from)))
+    if (isOps) {
+      $("actions").hidden = false; $("link").href = "/chat/" + cid
+      $("take").textContent = d.handler == "AI" ? "Take over" : "Give back to AI"
+      $("time").textContent = d.timeline.map(e => new Date(e.at * 1000).toLocaleTimeString() + "  " + e.type + "  " + e.actor + "  " + e.detail).join("\n")
+    }
+  }
+  $("send").onclick = async () => {
+    const t = $("text").value.trim(); if (!t) return; $("text").value = ""
+    await post(isOps ? `/api/ops/conv/${cid}/send` : `/api/chat/${cid}`, { text: t }); load()
+  }
+  $("take").onclick = async () => { await post(`/api/ops/conv/${cid}/takeover`); load() }
+  $("sync").onclick = async () => { await post("/api/ops/sync"); load() }
+  $("ops").hidden = !isOps; load(); setInterval(load, 3000)
+</script>

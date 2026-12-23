@@ -7,6 +7,7 @@ __pycache__/
 pilot_pack/
 probe*_output*.txt
 node_modules/
+app.db
 
 .tms_key
 client_brief.md
