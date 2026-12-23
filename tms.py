@@ -39,6 +39,18 @@ class RateLimiter:
 LIMITERS = defaultdict(RateLimiter)  # one per API key; needs a single server process
 
 
+def already_applied(shipment, action, body):
+    """True if the TMS already shows exactly this change, so writing again would duplicate it."""
+    if action == "reattempt":
+        booked = shipment.get("next_attempt") or {}
+        return (shipment.get("status") == "REATTEMPT_SCHEDULED"
+                and (booked.get("date"), booked.get("slot")) == (body.get("date"), body.get("slot")))
+    if action == "address":
+        current = shipment.get("address") or {}
+        return bool(body) and all(current.get(k) == v for k, v in body.items())
+    return action == "payment-mode" and shipment.get("payment_mode") == "PREPAID_PENDING"
+
+
 class Tms:
     def __init__(self, api_key, transport=None, sleep=asyncio.sleep, attempts=6):
         self.http = httpx.AsyncClient(
@@ -82,6 +94,9 @@ class Tms:
         return await self.request(
             "GET", "/v1/ndr", params={"status": "open", "page": page, "per_page": 50})
 
+    async def register_webhook(self, url):
+        return await self.request("POST", "/v1/webhooks", json={"url": url})
+
     async def get_shipment(self, awb):
         return await self.request("GET", f"/v1/shipments/{awb}")
 
@@ -100,6 +115,8 @@ class Tms:
                 if action == "rto":
                     return shipment
                 raise TmsError(409, "ALREADY_RTO", "no changes after RTO")
+            if already_applied(shipment, action, body):
+                return shipment
         return await self.request(
             "POST", f"/v1/shipments/{awb}/{action}", json=body, idem_key=idem_key)
 

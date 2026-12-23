@@ -24,6 +24,7 @@ from tms import IST, Tms, TmsError
 SECRET = os.getenv("APP_SECRET", "dev-only").encode()
 REMIND = float(os.getenv("REMIND_MINUTES", "180")) * 60
 LOCKS = defaultdict(asyncio.Lock)
+SYNC_LOCK, WAKE = asyncio.Lock(), asyncio.Event()
 REMINDER = {"en": "Reminder: ", "hinglish": "Reminder: ", "hi": "याद दिला रहे हैं: ", "ta": "நினைவூட்டல்: "}
 BOX = Fernet(base64.urlsafe_b64encode(hashlib.sha256(SECRET).digest()))  # encrypts eval API keys
 
@@ -118,15 +119,64 @@ async def remind():
 
 async def reminder_loop():
     while True:
-        await remind()
+        try:
+            await remind()
+        except Exception as err:  # keep the loop alive; names no customer data
+            print("reminder failed:", type(err).__name__)
         await asyncio.sleep(60)
+
+
+async def sweep(limit, full=False):
+    """Start conversations for open NDRs. full=True reads every page and takes the newest first."""
+    key = os.getenv("TMS_API_KEY")
+    async with SYNC_LOCK:
+        known, stopped = store.ids(), store.stopped_phones()
+        page, found = 1, []
+        while page and (full or len(found) < limit):
+            res = await Tms(key).list_ndr(page)
+            for ndr in res["data"]:
+                cid = digest(digest(key) + ndr["ndr_id"])  # same NDR, same id: no duplicates
+                if cid not in known and digest(ndr["customer"]["phone"]) not in stopped:
+                    found.append((cid, ndr))
+            page = res["next_page"]
+            if full:
+                await asyncio.sleep(3)  # 20 pages a minute leaves room for writes
+        if full:
+            found.sort(key=lambda item: item[1]["attempted_at"], reverse=True)
+        for cid, ndr in found[:limit]:
+            open_conv(cid, ndr, False)
+        return len(found[:limit])
+
+
+async def sync_loop():
+    """Every few minutes, or sooner when the webhook fires (webhooks can drop events)."""
+    public = os.getenv("RENDER_EXTERNAL_URL")
+    if public:
+        try:
+            await Tms(os.getenv("TMS_API_KEY")).register_webhook(f"{public}/api/webhooks/ndr/{digest('webhook')}")
+        except TmsError as err:
+            print("webhook not registered:", err.status)
+    while True:
+        try:
+            await sweep(int(os.getenv("SYNC_BATCH", "20")), full=True)
+        except Exception as err:
+            print("sync failed:", type(err).__name__)
+        await asyncio.sleep(60)  # never sweep back to back
+        try:
+            await asyncio.wait_for(WAKE.wait(), float(os.getenv("SYNC_MINUTES", "10")) * 60)
+        except asyncio.TimeoutError:
+            pass
+        WAKE.clear()
 
 
 @asynccontextmanager
 async def lifespan(_):
-    task = asyncio.create_task(reminder_loop())
+    tasks = [asyncio.create_task(reminder_loop())]
+    if os.getenv("AUTO_SYNC") == "true" and os.getenv("TMS_API_KEY"):
+        tasks.append(asyncio.create_task(sync_loop()))
     yield
-    task.cancel()
+    for task in tasks:
+        task.cancel()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -201,31 +251,22 @@ def ops_page():
 
 @app.post("/api/ops/sync", dependencies=[Depends(ops)])
 async def sync(limit: int = 20):
-    """Start conversations for open NDRs, following pages until `limit` new ones."""
-    key = os.getenv("TMS_API_KEY")
-    if not key:
+    if not os.getenv("TMS_API_KEY"):
         raise HTTPException(409, "set TMS_API_KEY")
-    stopped = store.stopped_phones()
-    page, made = 1, 0
-    while page and made < limit:
-        res = await Tms(key).list_ndr(page)
-        for ndr in res["data"]:
-            cid = digest(digest(key) + ndr["ndr_id"])  # same NDR, same id: no duplicates
-            if made < limit and not store.load(cid) and digest(ndr["customer"]["phone"]) not in stopped:
-                open_conv(cid, ndr, False)
-                made += 1
-        page = res["next_page"]
-    return {"started": made}
+    return {"started": await sweep(limit)}
+
+
+@app.post("/api/webhooks/ndr/{token}")
+def webhook(token: str):
+    if token != digest("webhook"):
+        raise HTTPException(404)
+    WAKE.set()  # the payload is not trusted: just look at the TMS again
+    return {}
 
 
 @app.get("/api/ops/list", dependencies=[Depends(ops)])
 def listing():
-    rows = store.summaries()
-    done = [r for r in rows if r["resolved_at"]]
-    metrics = {"contacted": len(rows), "resolved": len(done),
-               "rescued_pct": round(100 * sum(r["rescued"] for r in rows) / len(rows), 1) if rows else 0,
-               "avg_minutes_to_resolve": round(sum(r["resolved_at"] - r["created"] for r in done) / 60 / len(done), 1) if done else 0}
-    return {"rows": rows, "metrics": metrics}
+    return {"rows": store.summaries(200), "metrics": store.metrics()}
 
 
 @app.get("/api/ops/conv/{cid}", dependencies=[Depends(ops)])

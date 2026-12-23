@@ -63,3 +63,13 @@ def test_no_reattempt_after_rto():
 def test_sunday_is_skipped():
     assert allowed_dates(date(2026, 12, 25)) == [
         date(2026, 12, 25), date(2026, 12, 26), date(2026, 12, 28)]
+
+
+def test_same_booking_is_not_written_twice():
+    def handler(req):
+        assert req.method == "GET", "must not write again"
+        return httpx.Response(200, json={"status": "REATTEMPT_SCHEDULED",
+                                         "next_attempt": {"date": "2026-12-24", "slot": "evening"}})
+
+    body = {"date": "2026-12-24", "slot": "evening", "note": "again"}
+    asyncio.run(client(handler, "e").write("X", "reattempt", body, "job-3"))

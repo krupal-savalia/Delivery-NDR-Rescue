@@ -3,7 +3,7 @@ import os
 import time
 
 from sqlalchemy import (JSON, Boolean, Column, Float, Integer, MetaData, String, Table,
-                        create_engine, delete, insert, select, text)
+                        create_engine, delete, func, insert, select, text)
 
 url = os.getenv("DATABASE_URL", "sqlite:///app.db").replace("postgresql://", "postgresql+psycopg://")
 db = create_engine(url, pool_pre_ping=True)
@@ -39,10 +39,28 @@ def load(cid):
         return c.execute(select(chats.c.data).where(chats.c.id == cid)).scalar()
 
 
-def summaries():
+def summaries(limit):
     cols = [col for col in chats.c if col.name not in ("data", "phone", "next_due")]
     with db.connect() as c:
-        return [dict(r._mapping) for r in c.execute(select(*cols).order_by(chats.c.created.desc()))]
+        query = select(*cols).order_by(chats.c.created.desc()).limit(limit)
+        return [dict(r._mapping) for r in c.execute(query)]
+
+
+def metrics():
+    """Counted inside the database, over every chat."""
+    with db.connect() as c:
+        total, resolved, seconds = c.execute(select(
+            func.count(), func.count(chats.c.resolved_at),
+            func.avg(chats.c.resolved_at - chats.c.created))).one()
+        rescued = c.execute(select(func.count()).where(chats.c.rescued.is_(True))).scalar()
+    return {"contacted": total, "resolved": resolved,
+            "rescued_pct": round(100 * rescued / total, 1) if total else 0,
+            "avg_minutes_to_resolve": round(float(seconds or 0) / 60, 1)}
+
+
+def ids():
+    with db.connect() as c:
+        return set(c.execute(select(chats.c.id)).scalars())
 
 
 def due(now):

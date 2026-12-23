@@ -11,7 +11,7 @@ import api
 import store
 
 WRITES = []
-NDR = {"ndr_id": "N1", "awb": "A1", "brand": "B", "reason_code": "CUSTOMER_NOT_REACHABLE",
+NDR = {"ndr_id": "N1", "awb": "A1", "brand": "B", "reason_code": "CUSTOMER_NOT_REACHABLE", "attempted_at": "2026-12-23T05:00:00Z",
        "address": {"city": "Mumbai"}, "customer": {"preferred_language": "en", "phone": "9999999999"}}
 
 
@@ -87,3 +87,9 @@ def test_health_and_eval_key_is_encrypted():
 def test_home_page_goes_to_ops():
     res = web.get("/", follow_redirects=False)
     assert res.status_code in (302, 307) and res.headers["location"] == "/ops"
+
+
+def test_webhook_needs_the_token():
+    assert web.post("/api/webhooks/ndr/wrong").status_code == 404
+    assert web.post(f"/api/webhooks/ndr/{api.digest('webhook')}").status_code == 200
+    api.WAKE.clear()
